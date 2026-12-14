@@ -63,6 +63,16 @@ VIDEOS_DIR.mkdir(exist_ok=True)
 
 app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
 
+
+# Recherche sémantique : au démarrage, indexer en arrière-plan
+# les produits qui n'ont pas encore de vecteur
+import embeddings
+
+
+@app.on_event("startup")
+def index_products_for_semantic_search():
+    embeddings.start_background_indexing()
+
 # Routers
 from routers import (
     users, shops, products, services, orders, search, admin, tracking,

@@ -4,7 +4,8 @@ Un vendeur peut gérer uniquement les produits de sa propre boutique.
 """
 
 from fastapi import (
-    APIRouter, Depends, HTTPException, status, UploadFile, File, Query
+    APIRouter, Depends, HTTPException, status, UploadFile, File, Query,
+    BackgroundTasks,
 )
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, func
@@ -17,9 +18,13 @@ from auth import (
     require_seller, get_current_user, get_current_user_optional
 )
 from utils import save_image, save_video, delete_image, delete_video, PRODUCTS_DIR
+from embeddings import index_product
 
 
 router = APIRouter(prefix="/api/products", tags=["Produits"])
+
+# Champs utilisés pour la recherche sémantique : les modifier recalcule le vecteur
+SEARCHABLE_FIELDS = {"name", "description", "category", "color"}
 
 
 # ============================================================
@@ -59,6 +64,7 @@ def _get_owned_product(
 @router.post("/", response_model=ProductOut, status_code=status.HTTP_201_CREATED)
 def create_product(
     payload: ProductCreate,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(require_seller),
     db: Session = Depends(get_db),
 ):
@@ -91,6 +97,8 @@ def create_product(
     db.add(product)
     db.commit()
     db.refresh(product)
+    # Vecteur de recherche sémantique, calculé après la réponse
+    background_tasks.add_task(index_product, product.id)
     return product
 
 
@@ -101,6 +109,7 @@ def create_product(
 @router.post("/{product_id}/photo", response_model=ProductOut)
 async def upload_product_photo(
     product_id: int,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     current_user: User = Depends(require_seller),
     db: Session = Depends(get_db),
@@ -118,6 +127,8 @@ async def upload_product_photo(
     product.photo_url = photo_url
     db.commit()
     db.refresh(product)
+    # La photo fait partie du vecteur : on le recalcule
+    background_tasks.add_task(index_product, product.id)
     return product
 
 
@@ -264,6 +275,7 @@ def get_product(
 def update_product(
     product_id: int,
     payload: ProductUpdate,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(require_seller),
     db: Session = Depends(get_db),
 ):
@@ -282,6 +294,8 @@ def update_product(
     
     db.commit()
     db.refresh(product)
+    if SEARCHABLE_FIELDS & update_data.keys():
+        background_tasks.add_task(index_product, product.id)
     return product
 
 

@@ -10,8 +10,6 @@ from fastapi import APIRouter, Depends, Query, UploadFile, File, Form, HTTPExcep
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, func, or_, and_, text
-from google import genai
-from google.genai import types
 
 from database import get_db
 from models import Product, Shop, User, Service
@@ -19,21 +17,12 @@ from schemas import ProductOut
 
 router = APIRouter(prefix="/api/search", tags=["Recherche"])
 
-# 🆕 Initialisation du client Gemini pour la recherche sémantique
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+# 🆕 Recherche sémantique : fonctions Gemini partagées avec l'indexation des produits
+import embeddings
 
-# 🆕 Modèles essayés dans l'ordre pour décrire une image (le premier qui fonctionne est utilisé)
-GEMINI_VISION_MODELS = [
-    m.strip()
-    for m in os.environ.get(
-        "GEMINI_VISION_MODEL", "gemini-3.8-flash,gemini-2.5-flash"
-    ).split(",")
-    if m.strip()
-]
-
-# 🆕 Modèle d'embedding : DOIT rester celui utilisé pour vectoriser les produits
-GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
+# Similarité minimale pour qu'un produit soit proposé (0 = tout renvoyer).
+# En dessous, le produit n'a probablement rien à voir avec la recherche.
+SEMANTIC_MIN_SIMILARITY = float(os.environ.get("SEMANTIC_MIN_SIMILARITY", "0.65"))
 
 
 # ============================================================
@@ -358,54 +347,6 @@ def get_popular_searches(
 # 8. 🆕 RECHERCHE SÉMANTIQUE (Texte ou Image via Gemini)
 # ============================================================
 
-def _describe_image(image_bytes: bytes, mime_type: str, user_hint: str = "") -> str:
-    """Décrit une image de produit en quelques mots (fonction synchrone)."""
-    prompt = (
-        "Tu aides à retrouver des produits dans une marketplace. "
-        "Décris précisément le produit principal visible sur cette image en 1 à 2 phrases courtes, "
-        "en français : nom du produit, catégorie, couleur, matière, style. "
-        "Réponds uniquement avec la description, sans introduction."
-    )
-    if user_hint:
-        prompt += f" Indication supplémentaire de l'utilisateur : {user_hint}"
-
-    last_error = None
-
-    for model_name in GEMINI_VISION_MODELS:
-        try:
-            response = gemini_client.models.generate_content(
-                model=model_name,
-                contents=[
-                    types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
-                    prompt,
-                ],
-            )
-            return (response.text or "").strip()
-        except Exception as e:
-            message = str(e)
-            # Modèle retiré / introuvable → on essaie le suivant
-            if "404" in message or "NOT_FOUND" in message:
-                last_error = e
-                continue
-            # Autre erreur (clé, quota, image...) → on la remonte directement
-            raise
-
-    raise last_error or RuntimeError("Aucun modèle de description d'image disponible.")
-
-
-def _embed_text(query_text: str) -> List[float]:
-    """Vectorise un texte avec le même modèle que les produits (fonction synchrone)."""
-    result = gemini_client.models.embed_content(
-        model=GEMINI_EMBEDDING_MODEL,
-        contents=query_text,
-        config=types.EmbedContentConfig(
-            task_type="RETRIEVAL_QUERY",
-            output_dimensionality=768,
-        ),
-    )
-    return result.embeddings[0].values
-
-
 @router.post("/semantic")
 async def semantic_search(
     query_text: str = Form(None, description="Texte à rechercher"),
@@ -418,7 +359,7 @@ async def semantic_search(
     Les images sont d'abord décrites en texte par Gemini, puis vectorisées
     avec Gemini Embeddings pour trouver les produits les plus similaires.
     """
-    if not gemini_client:
+    if not embeddings.is_enabled():
         raise HTTPException(
             status_code=500,
             detail="Clé API Gemini manquante sur le serveur.",
@@ -448,7 +389,7 @@ async def semantic_search(
         if image_bytes:
             # Les appels Gemini sont synchrones : on les sort de la boucle async
             image_description = await run_in_threadpool(
-                _describe_image, image_bytes, mime_type, clean_text
+                embeddings.describe_image, image_bytes, mime_type, clean_text
             )
 
             if not image_description:
@@ -463,8 +404,8 @@ async def semantic_search(
             )
 
         # 2. Générer l'embedding de la requête
-        query_vector = await run_in_threadpool(_embed_text, search_text)
-        vector_str = '[' + ','.join(str(x) for x in query_vector) + ']'
+        query_vector = await run_in_threadpool(embeddings.embed_text, search_text)
+        vector_str = embeddings.to_pgvector(query_vector)
 
         # 3. Chercher les produits les plus proches (similarité cosinus)
         sql = text("""
@@ -473,11 +414,12 @@ async def semantic_search(
                 1 - (embedding <=> CAST(:vec AS vector)) AS similarity
             FROM products
             WHERE embedding IS NOT NULL
+              AND 1 - (embedding <=> CAST(:vec AS vector)) >= :min_sim
             ORDER BY embedding <=> CAST(:vec AS vector)
             LIMIT :limit;
         """)
 
-        rows = db.execute(sql, {"vec": vector_str, "limit": limit}).fetchall()
+        rows = db.execute(sql, {"vec": vector_str, "limit": limit, "min_sim": SEMANTIC_MIN_SIMILARITY}).fetchall()
 
         results = []
         for row in rows:
